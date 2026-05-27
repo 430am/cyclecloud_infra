@@ -7,11 +7,11 @@ resource "azurerm_private_dns_zone" "zones" {
 }
 
 resource "azurerm_private_dns_zone_virtual_network_link" "zones" {
-  for_each = toset(local.private_dns_names)
+  for_each = azurerm_private_dns_zone.zones
 
   name                  = "${each.key}-link"
-  private_dns_zone_name = each.key
-  resource_group_name   = azurerm_resource_group.cyclecloud.name
+  private_dns_zone_name = each.value.name
+  resource_group_name   = each.value.resource_group_name
   virtual_network_id    = data.azurerm_virtual_network.current.id
 }
 

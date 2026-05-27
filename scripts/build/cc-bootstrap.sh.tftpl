@@ -64,10 +64,37 @@ log "starting cc-bootstrap (admin_user=$ADMIN_USER, kv=$KV_NAME)"
 log "stage 1: az login --identity + Key Vault fetch"
 az login --identity --allow-no-subscriptions >/dev/null
 
-CCPASSWORD=$(az keyvault secret show --vault-name "$KV_NAME" \
-  --name "$PWD_SECRET" --query value -o tsv)
-CCPUBKEY=$(az keyvault secret show --vault-name "$KV_NAME" \
-  --name "$PUBKEY_SECRET" --query value -o tsv)
+# Retry helper: the Key Vault private endpoint A record can lag behind
+# the VM's first DNS query (especially on systemd-resolved caches), in
+# which case the first lookup resolves to the public endpoint and is
+# rejected by the vault's deny-by-default firewall ("Client address is
+# not authorized"). Flushing the resolver cache between attempts forces
+# a re-query that picks up the private IP.
+kv_secret() {
+  local secret_name="$1"
+  local attempts=10
+  local delay=15
+  local value rc
+  for i in $(seq 1 "$attempts"); do
+    if value=$(az keyvault secret show --vault-name "$KV_NAME" \
+      --name "$secret_name" --query value -o tsv 2>&1); then
+      printf '%s' "$value"
+      return 0
+    fi
+    rc=$?
+    log "  KV fetch for $secret_name failed (attempt $i/$attempts, rc=$rc): $value" >&2
+    if command -v resolvectl >/dev/null 2>&1; then
+      resolvectl flush-caches || true
+    elif command -v systemd-resolve >/dev/null 2>&1; then
+      systemd-resolve --flush-caches || true
+    fi
+    sleep "$delay"
+  done
+  return 1
+}
+
+CCPASSWORD=$(kv_secret "$PWD_SECRET")
+CCPUBKEY=$(kv_secret "$PUBKEY_SECRET")
 export CCPASSWORD CCPUBKEY
 
 # -------- Stage 2: substitute placeholders in account_data.json --------------

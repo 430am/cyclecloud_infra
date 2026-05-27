@@ -33,9 +33,9 @@ Adapted from [`430am/cyclecloud_as_code`](https://github.com/430am/cyclecloud_as
 | [terraform/monitor.tf](terraform/monitor.tf) | Log Analytics workspace + linked monitoring storage account + diagnostic settings for KV / VM / monitoring SA / locker SA. |
 | [terraform/private_endpoints.tf](terraform/private_endpoints.tf) | Private DNS zones (vnet-linked), AMPLS scope, PEs for Key Vault, monitoring SA (blob + table), locker SA (blob), and AMPLS. |
 | [terraform/roles.tf](terraform/roles.tf) | Custom `CycleCloud Orchestrator Role <naming>` at subscription scope, assigned to the VM's system-assigned MI and the user-assigned identity. KV Administrator for the caller; KV Secrets User + Storage Blob Data Contributor for the VM identity. |
-| [terraform/cyclecloud.tf](terraform/cyclecloud.tf) | Rocky 8 VM, NIC in the `server` subnet, SystemAssigned + UserAssigned identity, cloud-init from [scripts/build/cloud-config.yaml.tftpl](scripts/build/cloud-config.yaml.tftpl), AzureMonitorLinuxAgent extension. |
-| [scripts/build/cloud-config.yaml.tftpl](scripts/build/cloud-config.yaml.tftpl) | cloud-init: installs OpenJDK 8 + Azure CLI + `cyclecloud8` from the Microsoft `yumrepos/*` channels, opens 8080 in firewalld, sets SELinux permissive for the install, runs the bootstrap script. |
-| [scripts/build/cc-bootstrap.sh.tftpl](scripts/build/cc-bootstrap.sh.tftpl) | bash bootstrap rendered to `/usr/local/sbin/cc-bootstrap.sh` — fetches admin password + SSH public key from Key Vault via managed identity, bypasses the web wizard via `account_data.json`, runs `cyclecloud initialize` + `cyclecloud account create`, restores SELinux to enforcing, drops `/var/lib/cc-bootstrap.done` on success. |
+| [terraform/cyclecloud.tf](terraform/cyclecloud.tf) | Rocky 8 VM, NIC in the `server` subnet, SystemAssigned + UserAssigned identity, cloud-init from [scripts/build/cloud-config.yaml.tftpl](scripts/build/cloud-config.yaml.tftpl), AzureMonitorLinuxAgent extension. Explicit `depends_on` against the Key Vault private endpoint so cloud-init's first DNS lookup of the vault resolves to the PE, not the deny-by-default public endpoint. |
+| [scripts/build/cloud-config.yaml.tftpl](scripts/build/cloud-config.yaml.tftpl) | cloud-init: stops `dnf-makecache.timer` in `bootcmd` to avoid an rpm-lock race, waits for `/var/lib/rpm/.rpm.lock` to be free, pre-imports the Rocky + Microsoft GPG keys with retry, installs OpenJDK 8 + `python3.11` (needed for the CycleCloud CLI installer) + Azure CLI + `cyclecloud8` from the Microsoft `yumrepos/*` channels, sets SELinux permissive for the install, runs the bootstrap script. `firewalld` is intentionally not used — the server-subnet NSG already restricts 22/8080. |
+| [scripts/build/cc-bootstrap.sh.tftpl](scripts/build/cc-bootstrap.sh.tftpl) | bash bootstrap rendered to `/usr/local/sbin/cc-bootstrap.sh` — fetches admin password + SSH public key from Key Vault via managed identity (with a resolver-cache-flushing retry loop for PE A-record propagation), bypasses the web wizard via `account_data.json`, runs `cyclecloud initialize` + `cyclecloud account create`, restores SELinux to enforcing, drops `/var/lib/cc-bootstrap.done` on success. |
 | [scripts/post/downloadSSH.sh](scripts/post/downloadSSH.sh) | Convenience: pull the generated SSH private key from Key Vault to `~/.ssh/cyclecloud.pem`. |
 
 ## Prerequisites
@@ -82,6 +82,10 @@ in-VM bootstrap then runs for ~10–15 minutes. Tail
 SSH) to follow progress; the sentinel file `/var/lib/cc-bootstrap.done`
 indicates success.
 
+For a full stage-by-stage walkthrough of what runs on the VM (and
+why each stage is shaped the way it is), see
+[docs/bootstrap.md](docs/bootstrap.md).
+
 ## Post-deploy
 
 ```bash
@@ -111,3 +115,31 @@ ssh -i ~/.ssh/cyclecloud.pem ccadmin@$(terraform -chdir=terraform output -raw cy
 - Files-share (NFSv4.1 `sched` / `shared`) from the upstream repo is
   intentionally omitted; add it back if the downstream Slurm scheduler
   needs shared state.
+
+## Troubleshooting
+
+All bootstrap output lands in `/var/log/cloud-init-output.log` (everything
+cloud-init runs) and `/var/log/cc-bootstrap.log` (just the bash
+bootstrap, with `[ISO-8601] stage N: ...` headers). Two sentinels in
+`/var/lib`:
+
+| File | Meaning |
+|------|---------|
+| `/var/lib/cc-bootstrap.done` | Bootstrap completed end-to-end. |
+| `/var/lib/cc-bootstrap.failed` | Bootstrap failed; check the log for the last stage logged before the FATAL line. |
+
+If the bootstrap fails partway through, fix the underlying issue, then
+remove the sentinel and re-run the script directly — it's idempotent:
+
+```bash
+sudo rm -f /var/lib/cc-bootstrap.failed /var/lib/cc-bootstrap.done
+sudo /usr/local/sbin/cc-bootstrap.sh
+```
+
+Failure modes that were observed during development and are now guarded
+against (see [docs/bootstrap.md](docs/bootstrap.md) for details):
+
+- `Error: GPG check FAILED` / `can't create transaction lock on /var/lib/rpm/.rpm.lock` — `dnf-makecache.timer` racing the `packages:` module.
+- `python3: can't open file '/tmp/cyclecloud/cyclecloud-cli-installer/install.py'` — the `packages:` module failed mid-way and `unzip` was never installed.
+- `CycleCloud requires Python 3.8.0 or later, found: 3.6.8` — installer invoked with the Rocky 8 system python.
+- `Client address is not authorized and caller is not a trusted service` from `az keyvault secret show` — KV private endpoint A record not yet visible to the VM's resolver.

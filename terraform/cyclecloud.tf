@@ -51,7 +51,17 @@ resource "azurerm_network_interface" "cyclecloud" {
 }
 
 resource "azurerm_linux_virtual_machine" "cyclecloud" {
-  depends_on = [azurerm_marketplace_agreement.rocky]
+  # The Rocky marketplace agreement is a hard prerequisite. The Key
+  # Vault private endpoint is too: cloud-init resolves the vault
+  # hostname on first boot and Azure DNS only returns the
+  # privatelink (PE) address once the PE -> private DNS zone A record
+  # is in place. Without this dependency the VM can boot, resolve the
+  # *public* KV endpoint, get cached, and then have every `az keyvault`
+  # call rejected by the vault's deny-by-default firewall.
+  depends_on = [
+    azurerm_marketplace_agreement.rocky,
+    azurerm_private_endpoint.key_vault,
+  ]
 
   admin_username        = var.admin_username
   custom_data           = data.cloudinit_config.cyclecloud.rendered
@@ -92,6 +102,14 @@ resource "azurerm_linux_virtual_machine" "cyclecloud" {
     offer     = "rockylinux-x86_64"
     sku       = "8-base"
     version   = "latest"
+  }
+
+  # Marketplace images require matching plan information on the VM
+  # resource in addition to the accepted marketplace agreement above.
+  plan {
+    name      = "8-base"
+    product   = "rockylinux-x86_64"
+    publisher = "resf"
   }
 }
 

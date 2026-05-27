@@ -11,8 +11,34 @@
 # runtime by the managed identity (see /usr/local/sbin/cc-bootstrap.sh).
 # -----------------------------------------------------------------------------
 
+# `package_upgrade: true` was previously enabled here, but a failing
+# upgrade on the base Rocky image (e.g. a kernel upgrade that conflicts
+# with a still-locked dnf transaction from the image build) silently
+# aborts the entire packages module -- which meant `unzip` and friends
+# were never installed and the runcmd steps below ran with broken
+# prerequisites. We now install only what we need, and re-assert the
+# install in runcmd so a one-off transient dnf failure here doesn't
+# stop the bootstrap.
+
+# Stop dnf-makecache before the `packages:` module runs. The Rocky 8
+# cloud image enables dnf-makecache.timer, which fires the service a
+# few seconds after boot and grabs /var/lib/rpm/.rpm.lock. cloud-init's
+# packages module then races against it; when dnf tries to import the
+# Rocky/Microsoft GPG keys (a write to the rpm DB) the lock fails, the
+# import fails, every signature check then fails, and dnf bails out
+# with "Error: GPG check FAILED". We disable+stop the timer/service in
+# bootcmd because bootcmd runs *before* the packages module on every
+# boot.
+bootcmd:
+  - systemctl disable --now dnf-makecache.timer || true
+  - systemctl stop dnf-makecache.service || true
+
+# python3.11 is required for the CycleCloud CLI installer (>=3.8). The
+# Rocky 8 system python3 is 3.6.8 and the install.py script aborts with
+# "CycleCloud requires Python 3.8.0 or later" if invoked with it. We
+# keep python3/python3-pip in the list too because the bootstrap
+# script's `python3 - <<PY` helper only needs the stdlib.
 package_update: true
-package_upgrade: true
 packages:
   - ca-certificates
   - curl
@@ -22,6 +48,8 @@ packages:
   - policycoreutils-python-utils
   - python3
   - python3-pip
+  - python3.11
+  - python3.11-pip
   - unzip
 
 write_files:
@@ -122,11 +150,47 @@ write_files:
       ${indent(6, bootstrap_script)}
 
 runcmd:
+  # ----- Wait for any background dnf/rpm activity to finish ----------------
+  # bootcmd above stops dnf-makecache, but on a cold boot another image
+  # service (e.g. packagekit, leftover dnf-automatic) may still hold
+  # /var/lib/rpm/.rpm.lock. Polling for the lock before we touch dnf
+  # avoids the cascading "GPG check FAILED" / missing-package failures
+  # we hit on the previous boot, where the lock was unavailable during
+  # cloud-init's packages: module *and* during the runcmd dnf install.
+  - |
+    for i in $(seq 1 60); do
+      if ! fuser /var/lib/rpm/.rpm.lock >/dev/null 2>&1; then
+        echo "rpm lock free after $((i*5))s"; break
+      fi
+      echo "waiting for rpm lock (attempt $i/60)"
+      sleep 5
+    done
+
+  # ----- Pre-import GPG keys (with retry) ----------------------------------
+  # Importing keys is what actually failed first on the previous boot
+  # (lock contention -> key import skipped -> every package marked
+  # "Public key ... not installed"). Do it explicitly + retry so any
+  # failure is loud rather than silently breaking the install below.
+  - |
+    for i in $(seq 1 10); do
+      rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-rockyofficial \
+                   https://packages.microsoft.com/keys/microsoft.asc \
+        && break
+      echo "rpm --import failed (attempt $i/10); sleeping 10s"
+      sleep 10
+    done
+
+  # ----- Defensive re-install of prerequisites -----------------------------
+  # If the cloud-init `packages:` module above failed mid-way (e.g. a
+  # transient dnf mirror error during first boot), the runcmd steps that
+  # follow would silently run with missing binaries -- the original
+  # failure mode that left `unzip` and the CycleCloud CLI installer
+  # broken. Re-asserting the install here is cheap when packages are
+  # already present and makes the bootstrap order-independent.
+  - dnf -y install ca-certificates curl gnupg2 java-1.8.0-openjdk-headless jq policycoreutils-python-utils python3 python3-pip python3.11 python3.11-pip unzip
+
   # ----- Pin Java 8 as the default JRE -------------------------------------
   - alternatives --set java /usr/lib/jvm/jre-1.8.0-openjdk/bin/java
-
-  # ----- Import Microsoft signing key for the Azure CLI + CycleCloud repos -
-  - rpm --import https://packages.microsoft.com/keys/microsoft.asc
 
   # ----- Install Azure CLI + cyclecloud8 -----------------------------------
   - dnf -y install azure-cli cyclecloud8
@@ -137,17 +201,22 @@ runcmd:
   #               on the way out.
   - setenforce 0 || true
 
-  # ----- firewalld: open the CycleCloud web-UI port for in-VNet callers ---
-  - systemctl enable --now firewalld || true
-  - firewall-cmd --permanent --add-port=8080/tcp || true
-  - firewall-cmd --reload || true
+  # firewalld is intentionally NOT used: it's not in the base Rocky cloud
+  # image and the server subnet NSG already restricts ingress to 22/8080
+  # from the VNet + operator IPs. Re-introducing firewalld here would
+  # require an extra `dnf install firewalld` and provide no additional
+  # control over what the NSG already enforces.
 
   # ----- Wait for cycle_server to come up ----------------------------------
   - /opt/cycle_server/cycle_server await_startup
 
   # ----- Install the bundled CycleCloud CLI --------------------------------
+  # Must use python3.11 explicitly: the installer aborts on the Rocky 8
+  # system python3 (3.6.8) with "CycleCloud requires Python 3.8.0 or
+  # later". The resulting `cyclecloud` shim in --installdir is what the
+  # bootstrap script's stage 5/6 invocations call.
   - unzip -o /opt/cycle_server/tools/cyclecloud-cli.zip -d /tmp/cyclecloud
-  - python3 /tmp/cyclecloud/cyclecloud-cli-installer/install.py -y --system --installdir /opt/cycle_server/.cycle
+  - /usr/bin/python3.11 /tmp/cyclecloud/cyclecloud-cli-installer/install.py -y --system --installdir /opt/cycle_server/.cycle
 
   # ----- Bootstrap: admin user, CLI init, subscription registration -------
   - /usr/local/sbin/cc-bootstrap.sh
