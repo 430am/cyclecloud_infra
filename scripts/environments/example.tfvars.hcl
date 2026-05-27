@@ -22,7 +22,12 @@ subscription_id      = "00000000-0000-0000-0000-000000000000"
 tenant_id            = "00000000-0000-0000-0000-000000000000"
 resource_group_name  = "rg-existing-network"   # RG that owns the VNet
 virtual_network_name = "vnet-existing"
-vnet_address_space   = ["172.19.64.0/22"]      # must match the existing VNet's first prefix
+
+# The VNet's first address prefix is carved into three /24s
+# (cluster, private_endpoint, server) at plan time; the prefix must be
+# /22 or larger (a postcondition on the VNet data source enforces
+# this). The prefix itself is read from the data source -- you do not
+# need to declare it here.
 
 # ---------------------------------------------------------------------------
 # Optional: naming + region

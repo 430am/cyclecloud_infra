@@ -87,9 +87,3 @@ variable "vm_size" {
   description = "Azure VM SKU for the CycleCloud server. Default targets a general-purpose D-series with local SSD; CycleCloud's footprint is modest so this is sized for headroom."
   default     = "Standard_D4s_v3"
 }
-
-variable "vnet_address_space" {
-  type        = list(string)
-  description = "Address space of the existing virtual network. The first prefix is carved into three /24s (cluster, private_endpoint, server); those subranges must be free in the existing VNet."
-  default     = ["172.19.64.0/22"]
-}

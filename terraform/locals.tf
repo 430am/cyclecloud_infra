@@ -19,11 +19,12 @@ locals {
     if length(trimspace(ip)) > 0
   ])
 
-  # Subnets are carved out of the first prefix of the existing VNet. The
-  # caller is responsible for ensuring var.vnet_address_space[0] still has
-  # enough free space for these three /24s (with a /22 VNet that's the
-  # first three quarters).
-  base_cidr               = var.vnet_address_space[0]
+  # Subnets are carved out of the first prefix of the existing VNet,
+  # read directly from the azurerm_virtual_network data source. A
+  # postcondition on that data source asserts the prefix is /22 or
+  # larger so the three /24s below always fit; the caller is still
+  # responsible for ensuring those /24s aren't already in use.
+  base_cidr               = data.azurerm_virtual_network.current.address_space[0]
   cluster_subnet          = cidrsubnet(local.base_cidr, 2, 0)
   private_endpoint_subnet = cidrsubnet(local.base_cidr, 2, 1)
   server_subnet           = cidrsubnet(local.base_cidr, 2, 2)

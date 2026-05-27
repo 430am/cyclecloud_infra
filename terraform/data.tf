@@ -18,6 +18,20 @@ data "azurerm_resource_group" "virtual_network" {
 data "azurerm_virtual_network" "current" {
   name                = var.virtual_network_name
   resource_group_name = data.azurerm_resource_group.virtual_network.name
+
+  # The first prefix of the VNet is carved into three /24s
+  # (cluster, private_endpoint, server) by cidrsubnet() in locals.tf.
+  # A /22 leaves exactly four /24s -- three for us plus one for the
+  # caller -- so anything smaller (numerically greater) than /22 cannot
+  # accommodate the layout. Anything /22 or larger (e.g. /21, /20) is
+  # fine; the caller is still responsible for ensuring the first three
+  # /24s of the first prefix are not already in use.
+  lifecycle {
+    postcondition {
+      condition     = tonumber(split("/", self.address_space[0])[1]) <= 22
+      error_message = "The first address prefix of the supplied VNet (${self.name}) must be /22 or larger to fit the cluster, private_endpoint and server /24 subnets. Got: ${self.address_space[0]}."
+    }
+  }
 }
 
 data "http" "detected_ip" {

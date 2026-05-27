@@ -46,18 +46,26 @@ Adapted from [`430am/cyclecloud_as_code`](https://github.com/430am/cyclecloud_as
   assignments at subscription scope.
 - An existing resource group and virtual network in the target
   subscription, in the region you intend to deploy to.
-- The first prefix of the VNet (default `172.19.64.0/22`) must have
-  three /24s free: `x.x.0/24`, `x.x.1/24`, `x.x.2/24`.
+- The VNet's **first address prefix must be /22 or larger** (a
+  `postcondition` on the `azurerm_virtual_network` data source enforces
+  this at plan time). The first three /24s of that prefix must be free —
+  they're carved into the `cluster`, `private_endpoint` and `server`
+  subnets at plan time.
 
 ## Subnet layout
 
-`var.vnet_address_space[0]` is carved into three /24s via `cidrsubnet`:
+The first prefix of the existing VNet (read directly from the
+`azurerm_virtual_network` data source) is carved into three /24s via
+`cidrsubnet`. With a /22 VNet at `172.19.64.0/22`:
 
-| Subnet | Prefix (default VNet) | Purpose |
+| Subnet | Prefix (example /22) | Purpose |
 |---|---|---|
 | `cluster` | `172.19.64.0/24` | CycleCloud-managed compute nodes. |
 | `private_endpoint` | `172.19.65.0/24` | All `azurerm_private_endpoint` NICs. |
 | `server` | `172.19.66.0/24` | CycleCloud server VM NIC. NSG-protected. |
+
+Larger VNets (/21, /20, …) work too — the same three /24s are taken from
+the start of the first prefix and the rest is left untouched.
 
 ## Quickstart
 
