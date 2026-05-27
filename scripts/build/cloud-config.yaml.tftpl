@@ -1,0 +1,153 @@
+#cloud-config
+# =============================================================================
+# CycleCloud server cloud-init -- Rocky Linux 8
+# =============================================================================
+# Ported from the upstream Ubuntu 24.04 cloud-config. The shape is the
+# same (write template files first, then runcmd installs CycleCloud + the
+# Azure CLI + the bootstrap script) but the package source rewrites and
+# the install commands use dnf/rpm rather than apt.
+#
+# Secrets are NOT inlined here -- they are fetched from Key Vault at
+# runtime by the managed identity (see /usr/local/sbin/cc-bootstrap.sh).
+# -----------------------------------------------------------------------------
+
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - gnupg2
+  - java-1.8.0-openjdk-headless
+  - jq
+  - policycoreutils-python-utils
+  - python3
+  - python3-pip
+  - unzip
+
+write_files:
+  # Account record consumed by CycleCloud's first-boot wizard bypass.
+  # __CCPASSWORD__ / __CCPUBKEY__ are placeholders -- the bootstrap
+  # script substitutes the real values it pulls from Key Vault before
+  # installing this file into /opt/cycle_server/config/data.
+  - path: /tmp/cyclecloud/account_data.json
+    permissions: "0600"
+    owner: root:root
+    content: |
+      [
+        {
+          "AdType": "Application.Setting",
+          "Name": "cycleserver.installation.initial_user",
+          "Value": "${admin_user}"
+        },
+        {
+          "AdType": "AuthenticatedUser",
+          "Name": "${admin_user}",
+          "RawPassword": "__CCPASSWORD__",
+          "Superuser": true
+        },
+        {
+          "AdType": "Credential",
+          "CredentialType": "PublicKey",
+          "Name": "${admin_user}/public",
+          "PublicKey": "__CCPUBKEY__"
+        },
+        {
+          "AdType": "Application.Setting",
+          "Name": "cycleserver.installation.complete",
+          "Value": true
+        }
+      ]
+
+  - path: /tmp/cyclecloud/azure_data.json
+    permissions: "0644"
+    owner: root:root
+    content: |
+      {
+        "Environment": "public",
+        "AzureRMUseManagedIdentity": true,
+        "AzureResourceGroup": "${resource_group_name}",
+        "AzureRMApplicationId": null,
+        "AzureRMApplicationSecret": null,
+        "AzureRMSubscriptionId": "${subscription_id}",
+        "AzureRMTenantId": null,
+        "DefaultAccount": true,
+        "Location": "${location}",
+        "Name": "azure",
+        "Provider": "azure",
+        "ProviderId": "${subscription_id}",
+        "RMStorageAccount": "${storage_account_name}",
+        "RMStorageContainer": "${storage_container_name}",
+        "LockerAuthMode": "ManagedIdentity",
+        "LockerIdentity": "${locker_identity_id}",
+        "AcceptMarketplaceTerms": true
+      }
+
+  # Microsoft package signing key, used by both the Azure CLI and
+  # CycleCloud dnf repos below.
+  - path: /etc/pki/rpm-gpg/microsoft.asc
+    permissions: "0644"
+    owner: root:root
+    content: |
+      # Imported from https://packages.microsoft.com/keys/microsoft.asc
+
+  - path: /etc/yum.repos.d/azure-cli.repo
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [azure-cli]
+      name=Azure CLI
+      baseurl=https://packages.microsoft.com/yumrepos/azure-cli
+      enabled=1
+      gpgcheck=1
+      gpgkey=https://packages.microsoft.com/keys/microsoft.asc
+
+  - path: /etc/yum.repos.d/cyclecloud.repo
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [cyclecloud]
+      name=cyclecloud
+      baseurl=https://packages.microsoft.com/yumrepos/cyclecloud
+      enabled=1
+      gpgcheck=1
+      gpgkey=https://packages.microsoft.com/keys/microsoft.asc
+
+  # Bootstrap script rendered from cc-bootstrap.sh.tftpl. The bash body
+  # is indented by 6 spaces so it nests cleanly under the YAML literal
+  # block.
+  - path: /usr/local/sbin/cc-bootstrap.sh
+    permissions: "0750"
+    owner: root:root
+    content: |
+      ${indent(6, bootstrap_script)}
+
+runcmd:
+  # ----- Pin Java 8 as the default JRE -------------------------------------
+  - alternatives --set java /usr/lib/jvm/jre-1.8.0-openjdk/bin/java
+
+  # ----- Import Microsoft signing key for the Azure CLI + CycleCloud repos -
+  - rpm --import https://packages.microsoft.com/keys/microsoft.asc
+
+  # ----- Install Azure CLI + cyclecloud8 -----------------------------------
+  - dnf -y install azure-cli cyclecloud8
+
+  # ----- SELinux: CycleCloud's installer writes outside the contexts that
+  #               targeted policy allows, so put it in permissive for the
+  #               first boot. The bootstrap script flips back to enforcing
+  #               on the way out.
+  - setenforce 0 || true
+
+  # ----- firewalld: open the CycleCloud web-UI port for in-VNet callers ---
+  - systemctl enable --now firewalld || true
+  - firewall-cmd --permanent --add-port=8080/tcp || true
+  - firewall-cmd --reload || true
+
+  # ----- Wait for cycle_server to come up ----------------------------------
+  - /opt/cycle_server/cycle_server await_startup
+
+  # ----- Install the bundled CycleCloud CLI --------------------------------
+  - unzip -o /opt/cycle_server/tools/cyclecloud-cli.zip -d /tmp/cyclecloud
+  - python3 /tmp/cyclecloud/cyclecloud-cli-installer/install.py -y --system --installdir /opt/cycle_server/.cycle
+
+  # ----- Bootstrap: admin user, CLI init, subscription registration -------
+  - /usr/local/sbin/cc-bootstrap.sh
